@@ -1,0 +1,239 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Outfit", system-ui, sans-serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+}
+
+:root {
+  --canvas: #f6f7f9;
+  --surface: #ffffff;
+  --surface-subtle: #eef0f4;
+  --ink: #111317;
+  --ink-muted: #5f6672;
+  --hairline: #e2e5eb;
+  --accent: #2f5bea;
+  --accent-hover: #2449c7;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  background-color: var(--canvas);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+  user-select: none;
+  touch-action: manipulation;
+}
+
+/* Allow text selection inside Admin inputs */
+input,
+textarea,
+select {
+  user-select: text;
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Virtual screen GPU-accelerated transitions */
+.kiosk-screen {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  opacity: 0;
+  pointer-events: none;
+  transform: translate3d(0, 14px, 0) scale(0.992);
+  transition: opacity 220ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 260ms cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: transform, opacity;
+}
+
+.kiosk-screen[data-active="true"] {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translate3d(0, 0, 0) scale(1);
+  z-index: 10;
+}
+
+/* Shutter flash animation */
+@keyframes shutter-flash {
+  0% {
+    opacity: 0;
+  }
+  12% {
+    opacity: 0.96;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.animate-shutter-flash {
+  animation: shutter-flash 380ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* Countdown number pop */
+@keyframes countdown-pop {
+  0% {
+    opacity: 0;
+    transform: scale(1.22);
+  }
+  25% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  85% {
+    opacity: 1;
+    transform: scale(0.96);
+  }
+  100% {
+    opacity: 0.4;
+    transform: scale(0.9);
+  }
+}
+
+.animate-countdown-pop {
+  animation: countdown-pop 960ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Subtle floating demo strip loop on Idle screen */
+@keyframes strip-float-slow {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) rotate(-3deg);
+  }
+  50% {
+    transform: translate3d(0, -10px, 0) rotate(-2deg);
+  }
+}
+
+@keyframes strip-float-alt {
+  0%,
+  100% {
+    transform: translate3d(0, -6px, 0) rotate(3.5deg);
+  }
+  50% {
+    transform: translate3d(0, 6px, 0) rotate(2.5deg);
+  }
+}
+
+.animate-strip-float-a {
+  animation: strip-float-slow 6.5s ease-in-out infinite;
+}
+
+.animate-strip-float-b {
+  animation: strip-float-alt 7.2s ease-in-out infinite;
+}
+
+/* Receipt dispensing slide from slot */
+@keyframes receipt-dispense {
+  0% {
+    transform: translate3d(0, -68%, 0);
+  }
+  30% {
+    transform: translate3d(0, -44%, 0);
+  }
+  55% {
+    transform: translate3d(0, -24%, 0);
+  }
+  80% {
+    transform: translate3d(0, -7%, 0);
+  }
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.animate-receipt-dispense {
+  animation: receipt-dispense 2.4s cubic-bezier(0.25, 0.46, 0.45, 0.94) forwards;
+}
+
+/* Slot pop on thumbnail assign */
+@keyframes slot-pop {
+  0% {
+    transform: scale(0.94);
+    opacity: 0.7;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+.animate-slot-pop {
+  animation: slot-pop 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Subtle serrated receipt edge using CSS radial-gradient */
+.receipt-edge-bottom {
+  background-image: linear-gradient(135deg, #ffffff 50%, transparent 50%),
+    linear-gradient(225deg, #ffffff 50%, transparent 50%);
+  background-position: bottom left;
+  background-repeat: repeat-x;
+  background-size: 12px 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-strip-float-a,
+  .animate-strip-float-b,
+  .animate-receipt-dispense,
+  .animate-countdown-pop {
+    animation: none !important;
+  }
+  .kiosk-screen {
+    transition: opacity 120ms ease !important;
+    transform: none !important;
+  }
+}
+
+/* 80mm thermal receipt print stylesheet (window.print() / RawBT / Thermer fallback) */
+.print-receipt-only {
+  display: none;
+}
+
+@media print {
+  @page {
+    size: 80mm auto;
+    margin: 0;
+  }
+  html,
+  body,
+  #root {
+    height: auto !important;
+    width: 80mm !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-receipt-only {
+    display: block !important;
+    width: 80mm !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+  }
+  .print-receipt-only img {
+    display: block;
+    width: 100%;
+    height: auto;
+    image-rendering: pixelated;
+  }
+}

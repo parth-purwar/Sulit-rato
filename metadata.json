@@ -1,0 +1,6 @@
+{
+  "name": "FOURCUT",
+  "description": "Minimalist Korean-style 4-cut receipt photo booth kiosk with live camera capture, 576px thermal receipt dithering, ESC/POS printing, and QR digital strip downloads.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
