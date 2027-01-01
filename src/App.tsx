@@ -108,6 +108,7 @@ export default function App() {
   const [flashKey, setFlashKey] = useState<number>(0);
   const [sampleMode, setSampleMode] = useState<boolean>(false);
   const [shootingActive, setShootingActive] = useState<boolean>(false);
+  const [captureError, setCaptureError] = useState<string>('');
 
   // Rendered outputs for PRINT screen & @media print fallback
   const [digitalUrl, setDigitalUrl] = useState<string>('');
@@ -216,6 +217,7 @@ export default function App() {
     setCountdown(null);
     setShootingActive(false);
     setSampleMode(false);
+    setCaptureError('');
     setPreviewMode('digital');
     setPrintPreviewTab('receipt');
     setLocalDownloadOpen(false);
@@ -601,18 +603,22 @@ export default function App() {
 
   // Shooting sequence runner
   const runShootSequence = useCallback(
-    async (useSamples: boolean) => {
+    async (useSamples: boolean, startIndex = 0) => {
       shootLoopRef.current = {cancelled: false};
       const loopToken = shootLoopRef.current;
       setShootingActive(true);
       setSampleMode(useSamples);
+      setCaptureError('');
 
-      const captured: CapturedShot[] = [];
-      revokeShots(shotsRef.current);
-      setShots([]);
-      setSelectedIds([null, null, null, null]);
+      const captured: CapturedShot[] =
+        startIndex > 0 ? shotsRef.current.slice(0, startIndex) : [];
+      if (startIndex === 0) {
+        revokeShots(shotsRef.current);
+        setShots([]);
+        setSelectedIds([null, null, null, null]);
+      }
 
-      for (let i = 0; i < shotCountTarget; i++) {
+      for (let i = startIndex; i < shotCountTarget; i++) {
         if (loopToken.cancelled) return;
 
         // Countdown loop with manual "Shoot Now" skip & silent 1.5s Live Video recording
@@ -676,7 +682,14 @@ export default function App() {
         } else {
           shot = await captureFrame();
           if (!shot) {
-            shot = await captureSampleFrame(i);
+            // Never silently replace a guest's failed capture with stock demo photos
+            abortClipRecording();
+            setShootingActive(false);
+            setCountdown(null);
+            setCaptureError(
+              'We could not capture that photo from the camera. Please check the camera and try again.',
+            );
+            return;
           }
         }
 
@@ -727,7 +740,7 @@ export default function App() {
 
   // Start shooting automatically if camera is warm when entering SHOOT
   useEffect(() => {
-    if (screen === 'SHOOT' && !shootingActive && shots.length === 0) {
+    if (screen === 'SHOOT' && !shootingActive && shots.length === 0 && !captureError) {
       if (cameraStatus === 'ready') {
         runShootSequence(false);
       }
@@ -738,7 +751,15 @@ export default function App() {
         abortClipRecording();
       }
     };
-  }, [screen, cameraStatus, shootingActive, shots.length, runShootSequence, abortClipRecording]);
+  }, [
+    screen,
+    cameraStatus,
+    shootingActive,
+    shots.length,
+    captureError,
+    runShootSequence,
+    abortClipRecording,
+  ]);
 
   const handleTapStart = () => {
     boothAudio.unlock();
@@ -1596,9 +1617,49 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Center Countdown OR Camera Fallback Prompt */}
+              {/* Center Countdown OR Capture Error OR Camera Fallback Prompt */}
               <div className="flex-1 flex flex-col items-center justify-center text-center">
-                {countdown !== null ? (
+                {captureError ? (
+                  <div className="max-w-md bg-white text-[#111317] rounded-2xl p-7 border border-[#E2E5EB] shadow-2xl">
+                    <h2 className="font-display text-2xl font-bold">
+                      Photo capture failed
+                    </h2>
+                    <p className="mt-2 text-sm text-[#5F6672] leading-relaxed">
+                      {captureError}
+                    </p>
+                    <div className="mt-6 flex flex-col gap-2.5">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setCaptureError('');
+                          if (cameraStatus !== 'ready') {
+                            const ok = await startStream(config.selectedCameraId);
+                            if (!ok) {
+                              setCaptureError(
+                                'Camera is still unavailable. Please check the connection and retry.',
+                              );
+                              return;
+                            }
+                          }
+                          runShootSequence(false, shots.length);
+                        }}
+                        className="w-full min-h-[52px] rounded-xl bg-[#2F5BEA] text-white font-display text-base font-semibold hover:bg-[#2449C7] cursor-pointer"
+                      >
+                        Retry Shot {Math.min(shots.length + 1, shotCountTarget)}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCaptureError('');
+                          runShootSequence(false, 0);
+                        }}
+                        className="w-full min-h-[48px] rounded-xl border border-[#E2E5EB] bg-white text-sm font-medium text-[#111317] hover:bg-[#F6F7F9] cursor-pointer"
+                      >
+                        Restart Shoot
+                      </button>
+                    </div>
+                  </div>
+                ) : countdown !== null ? (
                   <div
                     key={`${shots.length}-${countdown}`}
                     className="font-display text-[9rem] sm:text-[13rem] font-bold leading-none text-white drop-shadow-[0_12px_40px_rgba(0,0,0,0.5)] animate-countdown-pop"

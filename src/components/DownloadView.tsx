@@ -130,7 +130,7 @@ export const DownloadView: React.FC<DownloadViewProps> = ({
                   onClick={() =>
                     triggerDownload(
                       payload.videoUrl,
-                      `${payload.storeName.toLowerCase()}-${payload.receiptNumber || 'video'}.webm`,
+                      `${payload.storeName.toLowerCase()}-${payload.receiptNumber || 'video'}.${payload.videoUrl.includes('.mp4') ? 'mp4' : 'webm'}`,
                     )
                   }
                   className="mt-5 w-full min-h-[50px] rounded-xl bg-[#2F5BEA] text-white text-sm font-semibold hover:bg-[#2449C7] disabled:opacity-40 inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"

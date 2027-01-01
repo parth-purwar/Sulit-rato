@@ -18,10 +18,11 @@ export interface CompositeVideoResult {
 function pickCompositeMime(): string {
   if (typeof MediaRecorder === 'undefined') return '';
   const candidates = [
+    'video/mp4;codecs=avc1.42E01E',
+    'video/mp4',
     'video/webm;codecs=vp9',
     'video/webm;codecs=vp8',
     'video/webm',
-    'video/mp4',
   ];
   for (const mime of candidates) {
     if (MediaRecorder.isTypeSupported?.(mime)) return mime;

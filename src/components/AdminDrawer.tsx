@@ -150,8 +150,7 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
 
         {!unlocked ? (
           <div className="p-8 flex flex-col items-center">
-            <p className="text-sm text-[#5F6672] mb-2">Enter 4-digit Admin PIN</p>
-            <p className="font-mono text-xs text-[#8A92A0] mb-6">Default: 1234</p>
+            <p className="text-sm text-[#5F6672] mb-6">Enter 4-digit Admin PIN</p>
             <div className="flex items-center gap-3 mb-3">
               {[0, 1, 2, 3].map((i) => (
                 <div
@@ -465,6 +464,11 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                     }}
                     className="mt-1 w-full min-h-[44px] px-3 rounded-lg border border-[#E2E5EB] text-sm font-mono"
                   />
+                  {config.adminPin === '1234' && (
+                    <span className="mt-1 block text-[11px] text-[#C93636]">
+                      Change this default PIN before opening the booth to guests.
+                    </span>
+                  )}
                 </label>
               </div>
               <label className="block">

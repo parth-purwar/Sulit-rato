@@ -25,7 +25,7 @@ export const DEFAULT_CONFIG: BoothConfig = {
   cloudflareWorkerUrl: '',
   videoEndpointUrl: '',
   countdownSeconds: 5,
-  totalShots: 6,
+  totalShots: 8,
   mirrorCamera: true,
   soundEnabled: true,
   selectedCameraId: '',

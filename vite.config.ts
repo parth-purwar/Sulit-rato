@@ -15,9 +15,9 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
-          name: 'FOURCUT Receipt Photo Booth',
-          short_name: 'FOURCUT',
-          description: 'Minimalist Korean-style 4-cut receipt photo booth kiosk with thermal printing and QR digital downloads.',
+          name: 'Sulit-rato Receipt Photo Booth',
+          short_name: 'Sulit-rato',
+          description: 'Minimalist Korean-style receipt photo booth kiosk with thermal printing and digital QR downloads.',
           theme_color: '#F6F7F9',
           background_color: '#F6F7F9',
           display: 'standalone',

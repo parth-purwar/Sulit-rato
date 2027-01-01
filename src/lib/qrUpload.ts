@@ -3,11 +3,18 @@ import type {BoothConfig} from '../types';
 /**
  * Google Apps Script Web App upload configuration.
  * Keep the endpoint URL separated here so it is easy to update or override in Admin.
+ *
+ * Security note: Because this URL ships in client code, enforce size limits,
+ * MIME/file-type validation, rate limiting, a 24-hour auto-delete trigger, and
+ * restricted Drive sharing permissions inside the Google Apps Script backend itself.
  */
 export const QR_UPLOAD_CONFIG = {
   endpointUrl:
     'https://script.google.com/macros/s/AKfycbw1EajY9VAnO7Fka0O6RaMjS94EvnTro9nJkxy9OvePabgfONANckERhTz4SzG8uQrbqQ/exec',
   expirationSeconds: 86400,
+  timeoutMs: 45_000,
+  maxPhotoBytes: 5 * 1024 * 1024,
+  maxVideoBytes: 12 * 1024 * 1024,
 } as const;
 
 export interface QrUploadResult {
@@ -94,7 +101,8 @@ export const DIGITAL_UNAVAILABLE_MESSAGE =
 /**
  * Uploads the final color photo strip JPEG data URL and 1.5s stitched composite
  * video data URL to the configured Google Apps Script Web App endpoint.
- * Uses Content-Type: text/plain to avoid CORS preflight blocks on Apps Script.
+ * Uses Content-Type: text/plain to avoid CORS preflight blocks on Apps Script,
+ * with a sensible upper-limit timeout so slow uploads fail gracefully.
  */
 export async function uploadSessionMediaForQr(params: {
   photoBlob: Blob;
@@ -131,13 +139,44 @@ export async function uploadSessionMediaForQr(params: {
     };
   }
 
+  // Client-side sanity checks (server-side validation is still required in Apps Script)
+  if (
+    photoBlob.size === 0 ||
+    photoBlob.size > QR_UPLOAD_CONFIG.maxPhotoBytes
+  ) {
+    return {
+      url: '',
+      source: 'static',
+      error: DIGITAL_UNAVAILABLE_MESSAGE,
+    };
+  }
+
+  const safeVideoBlob =
+    videoBlob && videoBlob.size > 0 && videoBlob.size <= QR_UPLOAD_CONFIG.maxVideoBytes
+      ? videoBlob
+      : null;
+
+  const timeoutController = new AbortController();
+  let timedOut = false;
+  const onParentAbort = () => timeoutController.abort();
+  if (signal) {
+    if (signal.aborted) {
+      return {url: '', source: 'static'};
+    }
+    signal.addEventListener('abort', onParentAbort, {once: true});
+  }
+  const timeoutTimer = window.setTimeout(() => {
+    timedOut = true;
+    timeoutController.abort();
+  }, QR_UPLOAD_CONFIG.timeoutMs);
+
   try {
     const [photoBase64, videoBase64] = await Promise.all([
       blobToDataUrl(photoBlob),
-      videoBlob ? blobToDataUrl(videoBlob) : Promise.resolve(''),
+      safeVideoBlob ? blobToDataUrl(safeVideoBlob) : Promise.resolve(''),
     ]);
 
-    const normalizedMime = normalizeVideoMime(videoMime || videoBlob?.type);
+    const normalizedMime = normalizeVideoMime(videoMime || safeVideoBlob?.type);
 
     const res = await fetch(endpoint, {
       method: 'POST',
@@ -149,7 +188,7 @@ export async function uploadSessionMediaForQr(params: {
         videoBase64,
         videoMime: normalizedMime,
       }),
-      signal,
+      signal: timeoutController.signal,
     });
 
     if (!res.ok) {
@@ -172,11 +211,11 @@ export async function uploadSessionMediaForQr(params: {
     return {
       url: returnedUrl,
       photoUrl: returnedUrl,
-      videoUrl: videoBlob ? returnedUrl : undefined,
+      videoUrl: safeVideoBlob ? returnedUrl : undefined,
       source: 'dynamic',
     };
   } catch (err) {
-    if ((err as Error)?.name === 'AbortError') {
+    if ((err as Error)?.name === 'AbortError' && !timedOut) {
       return {url: '', source: 'static'};
     }
     return {
@@ -184,6 +223,11 @@ export async function uploadSessionMediaForQr(params: {
       source: 'static',
       error: DIGITAL_UNAVAILABLE_MESSAGE,
     };
+  } finally {
+    window.clearTimeout(timeoutTimer);
+    if (signal) {
+      signal.removeEventListener('abort', onParentAbort);
+    }
   }
 }
 
