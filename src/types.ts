@@ -31,13 +31,16 @@ export type FilterPresetId =
 
 export type DitherAlgorithm = 'atkinson' | 'floyd-steinberg';
 
-export type QrMode = 'static' | 'imgbb' | 'cloudflare';
+export type QrMode = 'apps-script' | 'static';
 
 export interface CapturedShot {
   id: string;
   objectUrl: string;
   blob: Blob | null;
   sourceUrl?: string; // Used when synthesized from bundled studio samples
+  clipBlob?: Blob | null;
+  clipUrl?: string;
+  clipMimeType?: string;
   capturedAt: number;
   width: number;
   height: number;
@@ -50,9 +53,11 @@ export interface BoothConfig {
   staticQrUrl: string;
   staticQrLabel: string;
   qrMode: QrMode;
+  appsScriptUrl: string;
   imgbbApiKey: string;
   imgbbExpirationSeconds: number;
   cloudflareWorkerUrl: string;
+  videoEndpointUrl: string;
   countdownSeconds: 3 | 5 | 7;
   totalShots: 6 | 8;
   mirrorCamera: boolean;
@@ -118,5 +123,10 @@ export interface PrintJobState {
   message: string;
   qrUrl: string;
   qrSource: 'dynamic' | 'static' | 'local';
+  qrUploading?: boolean;
   qrError?: string;
+  videoStatus?: 'idle' | 'recording' | 'ready' | 'unavailable';
+  photoRemoteUrl?: string;
+  videoRemoteUrl?: string;
+  expiresAt?: number;
 }

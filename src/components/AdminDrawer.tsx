@@ -391,12 +391,11 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                 <QrCode className="w-4 h-4 text-[#5F6672]" />
                 QR Download Mode
               </div>
-              <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[#EEF0F4]">
+              <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[#EEF0F4]">
                 {(
                   [
+                    ['apps-script', 'Apps Script Drive'],
                     ['static', 'Static Link'],
-                    ['imgbb', 'ImgBB 24h'],
-                    ['cloudflare', 'R2 Worker'],
                   ] as Array<[QrMode, string]>
                 ).map(([mode, label]) => (
                   <button
@@ -414,27 +413,16 @@ export const AdminDrawer: React.FC<AdminDrawerProps> = ({
                 ))}
               </div>
 
-              {config.qrMode === 'imgbb' && (
+              {config.qrMode === 'apps-script' && (
                 <label className="block">
-                  <span className="text-xs text-[#5F6672]">ImgBB API Key</span>
-                  <input
-                    type="password"
-                    value={config.imgbbApiKey}
-                    onChange={(e) => patch('imgbbApiKey', e.target.value)}
-                    placeholder="Optional client upload key"
-                    className="mt-1 w-full min-h-[44px] px-3 rounded-lg border border-[#E2E5EB] text-sm font-mono"
-                  />
-                </label>
-              )}
-
-              {config.qrMode === 'cloudflare' && (
-                <label className="block">
-                  <span className="text-xs text-[#5F6672]">Cloudflare Worker Upload URL</span>
+                  <span className="text-xs text-[#5F6672]">
+                    Google Apps Script Web App URL
+                  </span>
                   <input
                     type="url"
-                    value={config.cloudflareWorkerUrl}
-                    onChange={(e) => patch('cloudflareWorkerUrl', e.target.value)}
-                    placeholder="https://your-worker.workers.dev/upload"
+                    value={config.appsScriptUrl}
+                    onChange={(e) => patch('appsScriptUrl', e.target.value)}
+                    placeholder="https://script.google.com/macros/s/.../exec"
                     className="mt-1 w-full min-h-[44px] px-3 rounded-lg border border-[#E2E5EB] text-sm font-mono"
                   />
                 </label>

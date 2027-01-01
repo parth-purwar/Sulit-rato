@@ -9,16 +9,21 @@ export const DEMO_STUDIO_IMAGES = [
   '/src/assets/images/booth_demo_pose4_1798819045804.jpg',
 ] as const;
 
+export const APPS_SCRIPT_UPLOAD_URL =
+  'https://script.google.com/macros/s/AKfycbw1EajY9VAnO7Fka0O6RaMjS94EvnTro9nJkxy9OvePabgfONANckERhTz4SzG8uQrbqQ/exec';
+
 export const DEFAULT_CONFIG: BoothConfig = {
   storeName: 'SULIT-RATO',
   receiptHeader: 'SELF PHOTO BOOTH · THERMAL STUDIO',
   receiptFooter: 'THANK YOU FOR VISITING · @SULITRATO',
   staticQrUrl: 'https://sulitrato.studio/memories',
   staticQrLabel: 'Scan for digital keepsake',
-  qrMode: 'static',
+  qrMode: 'apps-script',
+  appsScriptUrl: APPS_SCRIPT_UPLOAD_URL,
   imgbbApiKey: '',
   imgbbExpirationSeconds: 86400,
   cloudflareWorkerUrl: '',
+  videoEndpointUrl: '',
   countdownSeconds: 5,
   totalShots: 6,
   mirrorCamera: true,
@@ -59,6 +64,16 @@ export function loadConfig(): BoothConfig {
     }
     if (migrated.receiptFooter === 'THANK YOU FOR VISITING · TAG @FOURCUT') {
       migrated.receiptFooter = DEFAULT_CONFIG.receiptFooter;
+    }
+    // Migrate previous third-party / default static modes to Google Apps Script endpoint
+    if (
+      !migrated.appsScriptUrl ||
+      (migrated.qrMode as string) === 'imgbb' ||
+      (migrated.qrMode as string) === 'cloudflare' ||
+      !migrated.qrMode
+    ) {
+      migrated.appsScriptUrl = DEFAULT_CONFIG.appsScriptUrl;
+      migrated.qrMode = 'apps-script';
     }
     return {
       ...DEFAULT_CONFIG,

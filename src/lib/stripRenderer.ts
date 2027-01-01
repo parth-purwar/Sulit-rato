@@ -23,6 +23,7 @@ export interface RenderStripOptions {
   config: BoothConfig;
   templateDetails?: TemplateDetails;
   qrValue?: string;
+  qrFallbackMessage?: string;
   mode: 'digital' | 'thermal';
   receiptNumber?: string;
   timestamp?: Date;
@@ -177,9 +178,27 @@ function drawWrappedText(
   return curY;
 }
 
+export interface StripRenderResult {
+  canvas: HTMLCanvasElement;
+  photoRects: Array<{x: number; y: number; w: number; h: number; radius: number}>;
+}
+
+export async function renderStripWithGeometry(
+  opts: RenderStripOptions,
+): Promise<StripRenderResult> {
+  return renderStripInternal(opts);
+}
+
 export async function renderStripToCanvas(
   opts: RenderStripOptions,
 ): Promise<HTMLCanvasElement> {
+  const {canvas} = await renderStripInternal(opts);
+  return canvas;
+}
+
+async function renderStripInternal(
+  opts: RenderStripOptions,
+): Promise<StripRenderResult> {
   const {
     shots,
     layout,
@@ -188,6 +207,7 @@ export async function renderStripToCanvas(
     config,
     templateDetails,
     qrValue,
+    qrFallbackMessage,
     mode,
     receiptNumber = generateReceiptNumber(),
     timestamp = new Date(),
@@ -242,7 +262,9 @@ export async function renderStripToCanvas(
             ? Math.round(118 * scale)
             : Math.round(74 * scale);
 
-  const hasQrBlock = Boolean(qrValue) && (isThermal || frame.styleKind === 'promo');
+  const showQrSlot = isThermal || frame.styleKind === 'promo';
+  const hasQrBlock = Boolean(qrValue) && showQrSlot;
+  const hasQrFallback = !hasQrBlock && Boolean(qrFallbackMessage) && showQrSlot;
   const qrSize = Math.round((frame.styleKind === 'promo' ? 142 : 122) * scale);
   const footerBaseH = isBoarding
     ? 176
@@ -255,9 +277,8 @@ export async function renderStripToCanvas(
           : isContactSheet
             ? 104
             : 92;
-  const footerH = Math.round(
-    (footerBaseH + (hasQrBlock ? qrSize / scale + 36 : 0)) * scale,
-  );
+  const extraQrH = hasQrBlock ? qrSize / scale + 36 : hasQrFallback ? 82 : 0;
+  const footerH = Math.round((footerBaseH + extraQrH) * scale);
 
   const rowStride = cellH + indexLabelH;
   const gridH = rows * rowStride + (rows - 1) * gap;
@@ -441,7 +462,7 @@ export async function renderStripToCanvas(
   const gridStartX = outerPad + sideRailW;
   const gridStartY = headerH;
 
-  const photoRects: Array<{x: number; y: number; w: number; h: number}> = [];
+  const photoRects: Array<{x: number; y: number; w: number; h: number; radius: number}> = [];
   const effectiveFilter = isThermal
     ? `grayscale(1) brightness(${1 + (filter.brightnessDelta + config.thermalBrightness) / 140}) contrast(${1 + (filter.contrastDelta + config.thermalContrast) / 120})`
     : isNewspaper || isWanted
@@ -458,7 +479,7 @@ export async function renderStripToCanvas(
     const img = loadedImages[i];
     const radius = isThermal || isSharpFrame ? 0 : Math.round(frame.photoRadius * scale);
 
-    photoRects.push({x, y, w: cellW, h: cellH});
+    photoRects.push({x, y, w: cellW, h: cellH, radius});
 
     ctx.fillStyle = isThermal ? '#EEEEEE' : frame.isDark ? '#1D2027' : '#E9ECEF';
     drawRoundedRectPath(ctx, x, y, cellW, cellH, radius);
@@ -654,7 +675,7 @@ export async function renderStripToCanvas(
     cursorY += Math.round(14 * scale);
   }
 
-  // Crisp QR block drawn after dithering
+  // Crisp QR block drawn after dithering, OR centered fallback message when QR fails
   if (hasQrBlock && qrValue) {
     try {
       const qrCanvas = document.createElement('canvas');
@@ -678,6 +699,32 @@ export async function renderStripToCanvas(
     } catch {
       // Ignore QR error gracefully
     }
+  } else if (hasQrFallback && qrFallbackMessage) {
+    const maxLineW = canvasW - outerPad * 2 - Math.round(24 * scale);
+    ctx.fillStyle = mutedTextColor;
+    ctx.textAlign = 'center';
+    ctx.font = `500 ${Math.round(15 * scale)}px "IBM Plex Mono", monospace`;
+    const words = qrFallbackMessage.split(' ');
+    const lines: string[] = [];
+    let current = '';
+    for (const word of words) {
+      const test = current ? `${current} ${word}` : word;
+      if (ctx.measureText(test).width > maxLineW && current) {
+        lines.push(current);
+        current = word;
+      } else {
+        current = test;
+      }
+    }
+    if (current) lines.push(current);
+
+    const lineH = Math.round(21 * scale);
+    cursorY += Math.round(16 * scale);
+    for (const line of lines) {
+      ctx.fillText(line, canvasW / 2, cursorY);
+      cursorY += lineH;
+    }
+    cursorY += Math.round(16 * scale);
   }
 
   ctx.textAlign = 'center';
@@ -699,7 +746,7 @@ export async function renderStripToCanvas(
     );
   }
 
-  return canvas;
+  return {canvas, photoRects};
 }
 
 export function canvasToBlob(

@@ -6,14 +6,38 @@ export interface CameraDeviceInfo {
   label: string;
 }
 
+export interface RecordedClip {
+  blob: Blob;
+  url: string;
+  mimeType: string;
+}
+
+function pickSupportedVideoMime(): string {
+  if (typeof MediaRecorder === 'undefined') return '';
+  const candidates = [
+    'video/webm;codecs=vp9',
+    'video/webm;codecs=vp8',
+    'video/webm',
+    'video/mp4',
+  ];
+  for (const mime of candidates) {
+    if (MediaRecorder.isTypeSupported?.(mime)) return mime;
+  }
+  return '';
+}
+
 export function useCameraStream(selectedCameraId: string, mirror: boolean) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const clipChunksRef = useRef<BlobPart[]>([]);
+  const clipMimeRef = useRef<string>('video/webm');
 
   const [status, setStatus] = useState<'initializing' | 'ready' | 'unavailable'>('initializing');
   const [errorMessage, setErrorMessage] = useState<string>('');
   const [devices, setDevices] = useState<CameraDeviceInfo[]>([]);
+  const [isRecordingClip, setIsRecordingClip] = useState<boolean>(false);
 
   const refreshDevices = useCallback(async () => {
     if (!navigator.mediaDevices?.enumerateDevices) return;
@@ -31,12 +55,27 @@ export function useCameraStream(selectedCameraId: string, mirror: boolean) {
     }
   }, []);
 
+  const abortClipRecording = useCallback(() => {
+    const rec = recorderRef.current;
+    recorderRef.current = null;
+    clipChunksRef.current = [];
+    setIsRecordingClip(false);
+    if (rec && rec.state !== 'inactive') {
+      try {
+        rec.stop();
+      } catch {
+        // Ignore stop race
+      }
+    }
+  }, []);
+
   const stopStream = useCallback(() => {
+    abortClipRecording();
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
     }
-  }, []);
+  }, [abortClipRecording]);
 
   const startStream = useCallback(
     async (cameraId?: string) => {
@@ -78,7 +117,6 @@ export function useCameraStream(selectedCameraId: string, mirror: boolean) {
         await refreshDevices();
         return true;
       } catch (err) {
-        // Fallback: retry without exact deviceId if USB webcam was unplugged
         if (targetId) {
           try {
             const fallbackStream = await navigator.mediaDevices.getUserMedia({
@@ -119,12 +157,104 @@ export function useCameraStream(selectedCameraId: string, mirror: boolean) {
       navigator.mediaDevices?.removeEventListener?.('devicechange', handleDeviceChange);
       stopStream();
     };
-    // Keep camera warm: only restart if admin changes selectedCameraId
   }, [selectedCameraId, startStream, stopStream, refreshDevices]);
 
   /**
-   * Captures current video frame directly into a downscaled 640×480 canvas -> Blob + ObjectURL.
-   * Avoids storing 4K base64 strings in React state so Android tablets stay zero-lag.
+   * Starts silently recording a short clip from the warm webcam MediaStream
+   * (called during the last 1.5s of each photo countdown).
+   */
+  const startClipRecording = useCallback((): boolean => {
+    const stream = streamRef.current;
+    if (
+      !stream ||
+      typeof MediaRecorder === 'undefined' ||
+      status !== 'ready' ||
+      recorderRef.current
+    ) {
+      return false;
+    }
+
+    try {
+      const mimeType = pickSupportedVideoMime();
+      const options: MediaRecorderOptions = mimeType
+        ? {mimeType, videoBitsPerSecond: 1_200_000}
+        : {videoBitsPerSecond: 1_200_000};
+      const rec = new MediaRecorder(stream, options);
+      clipChunksRef.current = [];
+      clipMimeRef.current = mimeType || rec.mimeType || 'video/webm';
+
+      rec.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          clipChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorderRef.current = rec;
+      rec.start(120);
+      setIsRecordingClip(true);
+      return true;
+    } catch {
+      recorderRef.current = null;
+      clipChunksRef.current = [];
+      setIsRecordingClip(false);
+      return false;
+    }
+  }, [status]);
+
+  /**
+   * Stops the active countdown clip recorder and resolves the paired video Blob + ObjectURL.
+   */
+  const stopClipRecording = useCallback(async (): Promise<RecordedClip | null> => {
+    const rec = recorderRef.current;
+    if (!rec) return null;
+
+    recorderRef.current = null;
+    setIsRecordingClip(false);
+
+    if (rec.state === 'inactive') {
+      const chunks = clipChunksRef.current;
+      clipChunksRef.current = [];
+      if (!chunks.length) return null;
+      const mimeType = clipMimeRef.current || 'video/webm';
+      const blob = new Blob(chunks, {type: mimeType});
+      return {blob, url: URL.createObjectURL(blob), mimeType};
+    }
+
+    return new Promise<RecordedClip | null>((resolve) => {
+      const timeout = window.setTimeout(() => {
+        const chunks = clipChunksRef.current;
+        clipChunksRef.current = [];
+        if (!chunks.length) return resolve(null);
+        const mimeType = clipMimeRef.current || 'video/webm';
+        const blob = new Blob(chunks, {type: mimeType});
+        resolve({blob, url: URL.createObjectURL(blob), mimeType});
+      }, 900);
+
+      rec.onstop = () => {
+        window.clearTimeout(timeout);
+        const chunks = clipChunksRef.current;
+        clipChunksRef.current = [];
+        if (!chunks.length) {
+          resolve(null);
+          return;
+        }
+        const mimeType = clipMimeRef.current || rec.mimeType || 'video/webm';
+        const blob = new Blob(chunks, {type: mimeType});
+        resolve({blob, url: URL.createObjectURL(blob), mimeType});
+      };
+
+      try {
+        rec.stop();
+      } catch {
+        window.clearTimeout(timeout);
+        clipChunksRef.current = [];
+        resolve(null);
+      }
+    });
+  }, []);
+
+  /**
+   * Captures current video frame directly into a downscaled 720×540 canvas -> Blob + ObjectURL.
    */
   const captureFrame = useCallback(async (): Promise<CapturedShot | null> => {
     const video = videoRef.current;
@@ -133,7 +263,7 @@ export function useCameraStream(selectedCameraId: string, mirror: boolean) {
     }
 
     const outW = 720;
-    const outH = 540; // Crisp 4:3 matching thermal strip slot proportions
+    const outH = 540;
     if (!captureCanvasRef.current) {
       captureCanvasRef.current = document.createElement('canvas');
     }
@@ -188,7 +318,11 @@ export function useCameraStream(selectedCameraId: string, mirror: boolean) {
     status,
     errorMessage,
     devices,
+    isRecordingClip,
     startStream,
     captureFrame,
+    startClipRecording,
+    stopClipRecording,
+    abortClipRecording,
   };
 }

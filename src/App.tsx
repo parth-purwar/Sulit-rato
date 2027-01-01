@@ -5,6 +5,9 @@ import {
   Camera,
   Check,
   Download,
+  ExternalLink,
+  Film,
+  Loader2,
   Printer,
   RotateCcw,
   Upload,
@@ -36,7 +39,13 @@ import {
 } from './lib/presets';
 import {canvasToBlob, renderStripToCanvas} from './lib/stripRenderer';
 import {thermalPrinter} from './lib/escpos';
-import {uploadDigitalStripForQr} from './lib/qrUpload';
+import {
+  DIGITAL_UNAVAILABLE_MESSAGE,
+  type DownloadViewPayload,
+  parseDownloadViewHash,
+  uploadSessionMediaForQr,
+} from './lib/qrUpload';
+import {recordCompositeVideoStrip} from './lib/videoComposer';
 import {useCameraStream} from './hooks/useCameraStream';
 import {
   useFullscreen,
@@ -49,6 +58,7 @@ import {StripPreview} from './components/StripPreview';
 import {AdminDrawer} from './components/AdminDrawer';
 import {QrCanvas} from './components/QrCanvas';
 import {PWAInstallButton} from './components/PWAInstallButton';
+import {DownloadView} from './components/DownloadView';
 
 const SCREEN_TIMEOUTS: Record<ScreenId, number> = {
   IDLE: 0,
@@ -57,7 +67,7 @@ const SCREEN_TIMEOUTS: Record<ScreenId, number> = {
   SHOOT: 0, // Managed by capture sequence + 15s camera safety fallback
   SELECT: 60,
   FILTER: 45,
-  PRINT: 30,
+  PRINT: 60,
 };
 
 const STEP_LABELS: Record<Exclude<ScreenId, 'IDLE'>, {index: number; label: string}> = {
@@ -102,6 +112,9 @@ export default function App() {
   // Rendered outputs for PRINT screen & @media print fallback
   const [digitalUrl, setDigitalUrl] = useState<string>('');
   const [thermalUrl, setThermalUrl] = useState<string>('');
+  const [compositeVideoUrl, setCompositeVideoUrl] = useState<string>('');
+  const [compositeVideoExt, setCompositeVideoExt] = useState<'webm' | 'mp4'>('webm');
+  const [printPreviewTab, setPrintPreviewTab] = useState<'receipt' | 'video'>('receipt');
   const [thermalCanvasRefState, setThermalCanvasRefState] =
     useState<HTMLCanvasElement | null>(null);
   const [printJob, setPrintJob] = useState<PrintJobState>({
@@ -109,10 +122,17 @@ export default function App() {
     message: '',
     qrUrl: config.staticQrUrl,
     qrSource: 'static',
+    videoStatus: 'idle',
   });
   const [receiptNumber, setReceiptNumber] = useState<string>(() =>
     generateReceiptNumber(),
   );
+
+  // Hash-routed Download View (opened when guests scan the QR code) + local kiosk preview
+  const [downloadRoute, setDownloadRoute] = useState<DownloadViewPayload | null>(() =>
+    typeof window !== 'undefined' ? parseDownloadViewHash(window.location.hash) : null,
+  );
+  const [localDownloadOpen, setLocalDownloadOpen] = useState<boolean>(false);
 
   const [adminOpen, setAdminOpen] = useState(false);
 
@@ -134,7 +154,19 @@ export default function App() {
     devices: cameraDevices,
     startStream,
     captureFrame,
+    startClipRecording,
+    stopClipRecording,
+    abortClipRecording,
   } = useCameraStream(config.selectedCameraId, config.mirrorCamera);
+
+  // Listen for hash route changes to open/close DownloadView
+  useEffect(() => {
+    const onHashChange = () => {
+      setDownloadRoute(parseDownloadViewHash(window.location.hash));
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
 
   const updateConfig = useCallback((next: BoothConfig) => {
     setConfig(next);
@@ -145,6 +177,9 @@ export default function App() {
     list.forEach((s) => {
       if (s.objectUrl.startsWith('blob:')) {
         URL.revokeObjectURL(s.objectUrl);
+      }
+      if (s.clipUrl && s.clipUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(s.clipUrl);
       }
     });
   }, []);
@@ -158,10 +193,15 @@ export default function App() {
       if (prev.startsWith('blob:')) URL.revokeObjectURL(prev);
       return '';
     });
+    setCompositeVideoUrl((prev) => {
+      if (prev.startsWith('blob:')) URL.revokeObjectURL(prev);
+      return '';
+    });
   }, []);
 
   const resetSession = useCallback(() => {
     shootLoopRef.current.cancelled = true;
+    abortClipRecording();
     manualShutterResolverRef.current?.();
     manualShutterResolverRef.current = null;
     uploadAbortRef.current?.abort();
@@ -177,6 +217,8 @@ export default function App() {
     setShootingActive(false);
     setSampleMode(false);
     setPreviewMode('digital');
+    setPrintPreviewTab('receipt');
+    setLocalDownloadOpen(false);
     setTemplateDetails(createDefaultTemplateDetails());
     setThermalCanvasRefState(null);
     setPrintJob({
@@ -184,10 +226,12 @@ export default function App() {
       message: '',
       qrUrl: config.staticQrUrl,
       qrSource: 'static',
+      qrUploading: false,
+      videoStatus: 'idle',
     });
     setReceiptNumber(generateReceiptNumber());
     setScreen('IDLE');
-  }, [config.staticQrUrl, revokeOutputs, revokeShots]);
+  }, [abortClipRecording, config.staticQrUrl, revokeOutputs, revokeShots]);
 
   // Keyboard shortcut Ctrl+Shift+A for Admin overlay on desktop
   useEffect(() => {
@@ -279,18 +323,33 @@ export default function App() {
       const rxNo = generateReceiptNumber();
       const now = new Date();
       setReceiptNumber(rxNo);
+      const willUpload = config.qrMode === 'apps-script';
       setPrintJob({
         status: 'rendering',
-        message: 'Preparing digital strip & 576px thermal receipt...',
-        qrUrl: config.staticQrUrl,
+        message: 'Please wait while we create your digital copy.',
+        qrUrl: '',
         qrSource: 'static',
+        qrUploading: willUpload,
+        videoStatus: 'recording',
       });
 
       const controller = new AbortController();
       uploadAbortRef.current = controller;
 
       try {
-        // 1. Render Color Digital Strip + initial Thermal Strip in parallel
+        // 1. Render Color Digital Strip, initial Thermal Strip (no QR yet) & 1.5s Live Video in parallel
+        const compositePromise = recordCompositeVideoStrip({
+          shots: chosenShots,
+          layout,
+          frameId,
+          filterId,
+          config,
+          templateDetails,
+          receiptNumber: rxNo,
+          timestamp: now,
+          durationMs: 1500,
+        }).catch(() => null);
+
         const [digitalCanvas, initialThermalCanvas] = await Promise.all([
           renderStripToCanvas({
             shots: chosenShots,
@@ -299,7 +358,7 @@ export default function App() {
             filterId,
             config,
             templateDetails,
-            qrValue: config.staticQrUrl,
+            qrValue: undefined,
             mode: 'digital',
             receiptNumber: rxNo,
             timestamp: now,
@@ -311,15 +370,16 @@ export default function App() {
             filterId,
             config,
             templateDetails,
-            qrValue: config.staticQrUrl,
+            qrValue: undefined,
             mode: 'thermal',
             receiptNumber: rxNo,
             timestamp: now,
           }),
         ]);
 
-        const [digitalBlob, thermalBlob] = await Promise.all([
+        const [digitalBlob, digitalJpegBlob, thermalBlob] = await Promise.all([
           canvasToBlob(digitalCanvas, 'image/png', 0.94),
+          canvasToBlob(digitalCanvas, 'image/jpeg', 0.9),
           canvasToBlob(initialThermalCanvas, 'image/png', 1),
         ]);
 
@@ -330,95 +390,174 @@ export default function App() {
         setThermalUrl(tUrl);
         setThermalCanvasRefState(initialThermalCanvas);
 
-        if (config.soundEnabled) boothAudio.playPrintStart();
-
-        // 2. Kick off thermal printing & cloud QR upload in PARALLEL
-        setPrintJob({
-          status: 'printing',
-          message: thermalPrinter.isConnected()
-            ? `Printing ${copies} ${copies === 1 ? 'copy' : 'copies'} via WebUSB...`
-            : 'Receipt ready. Tap Print Receipt or scan QR below.',
-          qrUrl: config.staticQrUrl,
-          qrSource: 'static',
-        });
-
-        const printPromise = (async () => {
-          if (thermalPrinter.isConnected()) {
-            await thermalPrinter.printCanvas(initialThermalCanvas, copies);
-            return {mode: 'webusb' as const};
+        // 2. Finish 1.5s composite video before uploading digital copy
+        const videoResult = await compositePromise;
+        if (controller.signal.aborted) {
+          if (videoResult?.url.startsWith('blob:')) {
+            URL.revokeObjectURL(videoResult.url);
           }
-          return {mode: 'ready-fallback' as const};
-        })();
+          return;
+        }
 
-        const uploadPromise = uploadDigitalStripForQr(
-          digitalBlob,
+        if (videoResult) {
+          setCompositeVideoUrl(videoResult.url);
+          setCompositeVideoExt(videoResult.mimeType.includes('mp4') ? 'mp4' : 'webm');
+        }
+
+        const nextVideoStatus = videoResult ? 'ready' : 'unavailable';
+
+        setPrintJob((prev) => ({
+          ...prev,
+          qrUploading: willUpload,
+          videoStatus: nextVideoStatus,
+        }));
+
+        // 3. Create digital copy (POST JPEG strip + 1.5s video data URLs to Google Apps Script)
+        let qrResult: {
+          url: string;
+          photoUrl?: string;
+          videoUrl?: string;
+          expiresAt?: number;
+          source: 'dynamic' | 'static';
+          error?: string;
+        };
+        try {
+          qrResult = await uploadSessionMediaForQr({
+            photoBlob: digitalJpegBlob,
+            videoBlob: videoResult?.blob ?? null,
+            videoMime: videoResult?.mimeType,
+            config,
+            receiptNumber: rxNo,
+            signal: controller.signal,
+          });
+        } catch {
+          qrResult = {
+            url: '',
+            source: 'static',
+            error: DIGITAL_UNAVAILABLE_MESSAGE,
+          };
+        }
+
+        if (controller.signal.aborted) return;
+
+        const hasValidQr = Boolean(qrResult.url);
+
+        // 4. Re-render final 576px thermal receipt (and promo digital strip) with QR or fallback message
+        const finalThermal = await renderStripToCanvas({
+          shots: chosenShots,
+          layout,
+          frameId,
+          filterId,
           config,
-          controller.signal,
-        );
+          templateDetails,
+          qrValue: hasValidQr ? qrResult.url : undefined,
+          qrFallbackMessage: hasValidQr ? undefined : DIGITAL_UNAVAILABLE_MESSAGE,
+          mode: 'thermal',
+          receiptNumber: rxNo,
+          timestamp: now,
+        });
+        const finalThermalBlob = await canvasToBlob(finalThermal, 'image/png', 1);
+        setThermalUrl((prev) => {
+          if (prev.startsWith('blob:')) URL.revokeObjectURL(prev);
+          return URL.createObjectURL(finalThermalBlob);
+        });
+        setThermalCanvasRefState(finalThermal);
 
-        const [printRes, uploadRes] = await Promise.allSettled([
-          printPromise,
-          uploadPromise,
-        ]);
-
-        const qrResult =
-          uploadRes.status === 'fulfilled'
-            ? uploadRes.value
-            : {url: config.staticQrUrl, source: 'static' as const};
-
-        // If a dynamic QR URL came back, re-render the thermal preview with it
-        if (qrResult.source === 'dynamic' && qrResult.url !== config.staticQrUrl) {
-          const updatedThermal = await renderStripToCanvas({
+        if (frameId === 'promo-qr') {
+          const finalDigital = await renderStripToCanvas({
             shots: chosenShots,
             layout,
             frameId,
             filterId,
             config,
             templateDetails,
-            qrValue: qrResult.url,
-            mode: 'thermal',
+            qrValue: hasValidQr ? qrResult.url : undefined,
+            qrFallbackMessage: hasValidQr ? undefined : DIGITAL_UNAVAILABLE_MESSAGE,
+            mode: 'digital',
             receiptNumber: rxNo,
             timestamp: now,
           });
-          const updatedBlob = await canvasToBlob(updatedThermal, 'image/png', 1);
-          setThermalUrl((prev) => {
+          const finalDigitalBlob = await canvasToBlob(finalDigital, 'image/png', 0.94);
+          setDigitalUrl((prev) => {
             if (prev.startsWith('blob:')) URL.revokeObjectURL(prev);
-            return URL.createObjectURL(updatedBlob);
+            return URL.createObjectURL(finalDigitalBlob);
           });
-          setThermalCanvasRefState(updatedThermal);
         }
 
-        if (printRes.status === 'fulfilled' && printRes.value.mode === 'webusb') {
+        if (config.soundEnabled) boothAudio.playPrintStart();
+
+        // 5. Only auto-print after QR generation finishes (success or fallback)
+        let printedMode: 'webusb' | 'failed' | 'ready' = 'ready';
+        if (thermalPrinter.isConnected()) {
+          setPrintJob({
+            status: 'printing',
+            message: `Printing ${copies} ${copies === 1 ? 'copy' : 'copies'}...`,
+            qrUrl: qrResult.url,
+            qrSource: qrResult.source,
+            qrUploading: false,
+            qrError: qrResult.error,
+            videoStatus: nextVideoStatus,
+            photoRemoteUrl: qrResult.photoUrl,
+            videoRemoteUrl: qrResult.videoUrl,
+            expiresAt: qrResult.expiresAt,
+          });
+          try {
+            await thermalPrinter.printCanvas(finalThermal, copies);
+            printedMode = 'webusb';
+          } catch {
+            printedMode = 'failed';
+          }
+        }
+
+        if (printedMode === 'webusb') {
           setPrintJob({
             status: 'done',
-            message: `Printed ${copies} ${copies === 1 ? 'copy' : 'copies'} cleanly.`,
+            message: `Printed ${copies} ${copies === 1 ? 'copy' : 'copies'}.`,
             qrUrl: qrResult.url,
             qrSource: qrResult.source,
+            qrUploading: false,
             qrError: qrResult.error,
+            videoStatus: nextVideoStatus,
+            photoRemoteUrl: qrResult.photoUrl,
+            videoRemoteUrl: qrResult.videoUrl,
+            expiresAt: qrResult.expiresAt,
           });
-        } else if (printRes.status === 'rejected') {
+        } else if (printedMode === 'failed') {
           setPrintJob({
             status: 'fallback',
-            message: 'WebUSB busy — use System Print below.',
+            message: 'Printer busy — please tap Print to try again.',
             qrUrl: qrResult.url,
             qrSource: qrResult.source,
+            qrUploading: false,
             qrError: qrResult.error,
+            videoStatus: nextVideoStatus,
+            photoRemoteUrl: qrResult.photoUrl,
+            videoRemoteUrl: qrResult.videoUrl,
+            expiresAt: qrResult.expiresAt,
           });
         } else {
           setPrintJob({
             status: 'fallback',
-            message: 'Ready to print on 80mm thermal printer.',
+            message: 'Your receipt is ready to print.',
             qrUrl: qrResult.url,
             qrSource: qrResult.source,
+            qrUploading: false,
             qrError: qrResult.error,
+            videoStatus: nextVideoStatus,
+            photoRemoteUrl: qrResult.photoUrl,
+            videoRemoteUrl: qrResult.videoUrl,
+            expiresAt: qrResult.expiresAt,
           });
         }
       } catch (err) {
         setPrintJob({
           status: 'error',
-          message: (err as Error)?.message || 'Failed to render photo strip.',
-          qrUrl: config.staticQrUrl,
+          message: (err as Error)?.message || 'Failed to prepare your photo strip.',
+          qrUrl: '',
           qrSource: 'static',
+          qrUploading: false,
+          qrError: DIGITAL_UNAVAILABLE_MESSAGE,
+          videoStatus: 'unavailable',
         });
       }
     },
@@ -436,11 +575,17 @@ export default function App() {
     startPrintAndUpload(chosen);
   }, [ensureRequiredSelected, requiredShots, selectedIds, startPrintAndUpload]);
 
-  // Idle timer guard
+  // Idle timer guard (PRINT 60s countdown starts only after digital copy QR generation completes)
+  const isQrProcessing =
+    screen === 'PRINT' &&
+    (Boolean(printJob.qrUploading) ||
+      printJob.status === 'rendering' ||
+      printJob.status === 'idle');
+  const isPrintReady = screen === 'PRINT' && !isQrProcessing;
   const idleTimeout = SCREEN_TIMEOUTS[screen];
   const secondsLeft = useIdleTimer(
     idleTimeout,
-    screen !== 'IDLE' && !adminOpen,
+    screen !== 'IDLE' && !adminOpen && (screen !== 'PRINT' || isPrintReady),
     () => {
       if (screen === 'SELECT') {
         const filled = ensureRequiredSelected(shotsRef.current, selectedIds, requiredShots);
@@ -470,12 +615,29 @@ export default function App() {
       for (let i = 0; i < shotCountTarget; i++) {
         if (loopToken.cancelled) return;
 
-        // Countdown loop with manual "Shoot Now" skip
+        // Countdown loop with manual "Shoot Now" skip & silent 1.5s Live Video recording
         let skipRequested = false;
+        let clipTimer: number | null = null;
+        let clipStarted = false;
+
         for (let sec: number = config.countdownSeconds; sec >= 1; sec--) {
           if (loopToken.cancelled || skipRequested) break;
           setCountdown(sec);
           if (config.soundEnabled) boothAudio.playTick(sec === 1);
+
+          // Silently begin recording during the last ~1.5s (400ms into sec=2 through end of sec=1)
+          if (!useSamples && !clipStarted) {
+            if (sec === 2) {
+              clipTimer = window.setTimeout(() => {
+                clipTimer = null;
+                if (!loopToken.cancelled && !skipRequested) {
+                  clipStarted = startClipRecording();
+                }
+              }, 400);
+            } else if (sec === 1) {
+              clipStarted = startClipRecording();
+            }
+          }
 
           await new Promise<void>((resolve) => {
             const t = window.setTimeout(() => {
@@ -484,6 +646,10 @@ export default function App() {
             }, 950);
             manualShutterResolverRef.current = () => {
               skipRequested = true;
+              if (clipTimer !== null) {
+                window.clearTimeout(clipTimer);
+                clipTimer = null;
+              }
               window.clearTimeout(t);
               manualShutterResolverRef.current = null;
               resolve();
@@ -491,7 +657,15 @@ export default function App() {
           });
         }
 
-        if (loopToken.cancelled) return;
+        if (clipTimer !== null) {
+          window.clearTimeout(clipTimer);
+          clipTimer = null;
+        }
+
+        if (loopToken.cancelled) {
+          abortClipRecording();
+          return;
+        }
         setCountdown(null);
         setFlashKey((k) => k + 1);
         if (config.soundEnabled) boothAudio.playShutter();
@@ -506,8 +680,21 @@ export default function App() {
           }
         }
 
+        const recordedClip = useSamples ? null : await stopClipRecording();
+        if (recordedClip) {
+          shot = {
+            ...shot,
+            clipBlob: recordedClip.blob,
+            clipUrl: recordedClip.url,
+            clipMimeType: recordedClip.mimeType,
+          };
+        }
+
         if (loopToken.cancelled) {
           URL.revokeObjectURL(shot.objectUrl);
+          if (shot.clipUrl && shot.clipUrl.startsWith('blob:')) {
+            URL.revokeObjectURL(shot.clipUrl);
+          }
           return;
         }
 
@@ -526,12 +713,15 @@ export default function App() {
       setScreen('SELECT');
     },
     [
+      abortClipRecording,
       captureFrame,
       captureSampleFrame,
       config.countdownSeconds,
       config.soundEnabled,
       revokeShots,
       shotCountTarget,
+      startClipRecording,
+      stopClipRecording,
     ],
   );
 
@@ -545,9 +735,10 @@ export default function App() {
     return () => {
       if (screen !== 'SHOOT') {
         shootLoopRef.current.cancelled = true;
+        abortClipRecording();
       }
     };
-  }, [screen, cameraStatus, shootingActive, shots.length, runShootSequence]);
+  }, [screen, cameraStatus, shootingActive, shots.length, runShootSequence, abortClipRecording]);
 
   const handleTapStart = () => {
     boothAudio.unlock();
@@ -668,6 +859,37 @@ export default function App() {
   const selectedCount = selectedIds.slice(0, requiredShots).filter(Boolean).length;
   const currentStep = screen === 'IDLE' ? null : STEP_LABELS[screen];
 
+  // Standalone Download View (scanned from expiring QR or previewed locally from Print screen)
+  if (downloadRoute) {
+    return (
+      <DownloadView
+        payload={downloadRoute}
+        onBackToBooth={() => {
+          window.location.hash = '';
+          setDownloadRoute(null);
+        }}
+      />
+    );
+  }
+
+  if (localDownloadOpen) {
+    const fallbackExpiry =
+      printJob.expiresAt ??
+      Date.now() + (config.imgbbExpirationSeconds || 86400) * 1000;
+    return (
+      <DownloadView
+        payload={{
+          photoUrl: printJob.photoRemoteUrl || digitalUrl,
+          videoUrl: printJob.videoRemoteUrl || compositeVideoUrl,
+          storeName: config.storeName,
+          receiptNumber,
+          expiresAt: fallbackExpiry,
+        }}
+        onBackToBooth={() => setLocalDownloadOpen(false)}
+      />
+    );
+  }
+
   return (
     <>
       <div className="no-print relative h-full w-full overflow-hidden bg-[#F6F7F9] text-[#111317] flex flex-col">
@@ -709,11 +931,14 @@ export default function App() {
           )}
 
           <div className="flex items-center gap-3 shrink-0">
-            {screen !== 'IDLE' && idleTimeout > 0 && secondsLeft <= 15 && (
-              <span className="font-mono text-xs text-[#2F5BEA] font-medium whitespace-nowrap">
-                {secondsLeft}s
-              </span>
-            )}
+            {screen !== 'IDLE' &&
+              idleTimeout > 0 &&
+              (screen !== 'PRINT' || isPrintReady) &&
+              secondsLeft <= 15 && (
+                <span className="font-mono text-xs text-[#2F5BEA] font-medium whitespace-nowrap">
+                  {secondsLeft}s
+                </span>
+              )}
             {screen !== 'IDLE' ? (
               <button
                 type="button"
@@ -1357,6 +1582,9 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       shootLoopRef.current.cancelled = true;
+                      abortClipRecording();
+                      manualShutterResolverRef.current?.();
+                      manualShutterResolverRef.current = null;
                       setShootingActive(false);
                       setCountdown(null);
                       setScreen('FRAME');
@@ -1717,28 +1945,83 @@ export default function App() {
           >
             <div className="flex-1 w-full max-w-5xl mx-auto px-6 sm:px-10 py-6 flex flex-col justify-between gap-6">
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-                {/* Left: Receipt Dispensing Visual Slot */}
+                {/* Left: Receipt Dispensing Slot / 3s Live Video Toggle */}
                 <div className="lg:col-span-6 flex flex-col items-center">
-                  <div className="w-full max-w-[300px] h-5 rounded-full bg-[#111317] shadow-inner relative z-20" />
-                  <div className="w-full max-w-[272px] overflow-hidden -mt-2 pb-4 relative z-10">
-                    {thermalUrl ? (
-                      <div className="bg-white shadow-[0_20px_50px_rgba(17,19,23,0.16)] animate-receipt-dispense">
-                        <img
-                          src={thermalUrl}
-                          alt="576px dithered thermal receipt preview"
-                          className="w-full h-auto block"
-                          style={{imageRendering: 'pixelated'}}
-                        />
-                        <div className="h-3 bg-[#F6F7F9] receipt-edge-bottom" />
-                      </div>
-                    ) : (
-                      <div className="bg-white border border-[#E2E5EB] p-8 text-center">
-                        <p className="font-mono text-xs text-[#5F6672]">
-                          Rendering receipt...
-                        </p>
-                      </div>
-                    )}
+                  <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[#EEF0F4] mb-5 w-full max-w-[272px]">
+                    <button
+                      type="button"
+                      onClick={() => setPrintPreviewTab('receipt')}
+                      className={`min-h-[40px] rounded-md text-xs font-medium cursor-pointer transition-colors ${
+                        printPreviewTab === 'receipt'
+                          ? 'bg-white text-[#111317]'
+                          : 'text-[#5F6672]'
+                      }`}
+                    >
+                      Receipt
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPrintPreviewTab('video')}
+                      className={`min-h-[40px] rounded-md text-xs font-medium cursor-pointer transition-colors inline-flex items-center justify-center gap-1.5 ${
+                        printPreviewTab === 'video'
+                          ? 'bg-white text-[#111317]'
+                          : 'text-[#5F6672]'
+                      }`}
+                    >
+                      <Film className="w-3.5 h-3.5" />
+                      Live Video
+                    </button>
                   </div>
+
+                  {printPreviewTab === 'receipt' ? (
+                    <>
+                      <div className="w-full max-w-[300px] h-5 rounded-full bg-[#111317] shadow-inner relative z-20" />
+                      <div className="w-full max-w-[272px] overflow-hidden -mt-2 pb-4 relative z-10">
+                        {thermalUrl ? (
+                          <div className="bg-white shadow-[0_20px_50px_rgba(17,19,23,0.16)] animate-receipt-dispense">
+                            <img
+                              src={thermalUrl}
+                              alt="576px dithered thermal receipt preview"
+                              className="w-full h-auto block"
+                              style={{imageRendering: 'pixelated'}}
+                            />
+                            <div className="h-3 bg-[#F6F7F9] receipt-edge-bottom" />
+                          </div>
+                        ) : (
+                          <div className="bg-white border border-[#E2E5EB] p-8 text-center">
+                            <p className="font-mono text-xs text-[#5F6672]">
+                              Rendering receipt...
+                            </p>
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  ) : (
+                    <div className="w-full max-w-[320px] bg-white border border-[#E2E5EB] rounded-2xl p-4 shadow-[0_20px_50px_rgba(17,19,23,0.12)] flex flex-col items-center">
+                      {compositeVideoUrl ? (
+                        <video
+                          src={compositeVideoUrl}
+                          autoPlay
+                          loop
+                          muted
+                          playsInline
+                          className="w-full h-auto max-h-[460px] object-contain border border-[#E2E5EB] bg-black"
+                        />
+                      ) : printJob.videoStatus === 'recording' ? (
+                        <div className="w-full py-20 text-center bg-[#F6F7F9] rounded-xl">
+                          <p className="font-mono text-xs text-[#5F6672]">
+                            Preparing your video...
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="w-full py-20 text-center bg-[#F6F7F9] rounded-xl px-4">
+                          <p className="font-mono text-xs text-[#5F6672]">
+                            Live video recording unavailable on this browser.
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {/* Right: QR Download & Actions */}
@@ -1747,66 +2030,140 @@ export default function App() {
                     {receiptNumber}
                   </p>
                   <h2 className="mt-1 font-display text-3xl font-bold tracking-tight text-[#111317]">
-                    {printJob.status === 'done'
-                      ? 'Receipt printed'
-                      : printJob.status === 'rendering'
-                        ? 'Preparing your strip'
+                    {isQrProcessing
+                      ? 'Creating your digital copy'
+                      : printJob.status === 'done'
+                        ? 'Receipt printed'
                         : 'Your keepsake is ready'}
                   </h2>
-                  <p className="mt-2 text-sm text-[#5F6672]">{printJob.message}</p>
+                  <p className="mt-2 text-sm text-[#5F6672]">
+                    {isQrProcessing
+                      ? 'Please wait while we create your digital copy.'
+                      : printJob.message}
+                  </p>
 
                   {/* QR Code Card */}
                   <div className="mt-6 flex flex-col sm:flex-row items-center gap-5 p-4 rounded-xl bg-[#F6F7F9] border border-[#E2E5EB]">
-                    <div className="p-2 bg-white border border-[#E2E5EB] shrink-0">
-                      <QrCanvas value={printJob.qrUrl || config.staticQrUrl} size={136} />
-                    </div>
-                    <div className="text-center sm:text-left">
-                      <div className="text-base font-semibold text-[#111317]">
-                        {printJob.qrSource === 'dynamic'
-                          ? 'Scan for your color strip'
-                          : config.staticQrLabel}
+                    {isQrProcessing ? (
+                      <>
+                        <div className="p-2 bg-white border border-[#E2E5EB] shrink-0 w-[152px] h-[152px] flex items-center justify-center">
+                          <div className="flex flex-col items-center justify-center gap-2 text-[#5F6672]">
+                            <Loader2 className="w-7 h-7 animate-spin text-[#2F5BEA]" />
+                            <span className="text-xs font-medium">Please wait...</span>
+                          </div>
+                        </div>
+                        <div className="text-center sm:text-left min-w-0">
+                          <div className="text-base font-semibold text-[#111317]">
+                            Please wait while we create your digital copy
+                          </div>
+                          <p className="mt-1 text-xs text-[#5F6672] leading-relaxed">
+                            Your QR code and print button will be ready in just a moment.
+                          </p>
+                        </div>
+                      </>
+                    ) : printJob.qrUrl ? (
+                      <>
+                        <div className="p-2 bg-white border border-[#E2E5EB] shrink-0 w-[152px] h-[152px] flex items-center justify-center">
+                          <QrCanvas value={printJob.qrUrl} size={136} />
+                        </div>
+                        <div className="text-center sm:text-left min-w-0">
+                          <div className="text-base font-semibold text-[#111317]">
+                            {printJob.qrSource === 'dynamic'
+                              ? 'Scan for your digital copy'
+                              : config.staticQrLabel}
+                          </div>
+                          <p className="mt-1 text-xs text-[#5F6672] leading-relaxed">
+                            {printJob.qrSource === 'dynamic'
+                              ? 'Scan with your phone camera to download your photo and video.'
+                              : 'Scan with your phone camera to open the download link.'}
+                          </p>
+                        </div>
+                      </>
+                    ) : (
+                      <div className="w-full py-6 px-4 text-center">
+                        <p className="text-sm font-medium text-[#111317]">
+                          {DIGITAL_UNAVAILABLE_MESSAGE}
+                        </p>
                       </div>
-                      <p className="mt-1 text-xs text-[#5F6672] leading-relaxed">
-                        {printJob.qrError ||
-                          (printJob.qrSource === 'dynamic'
-                            ? 'Open camera to save the full-resolution color photo strip.'
-                            : 'Links directly to the booth keepsake URL configured in Admin.')}
-                      </p>
-                    </div>
+                    )}
                   </div>
 
                   {/* Direct Actions */}
                   <div className="mt-6 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <button
                       type="button"
+                      disabled={isQrProcessing || !thermalCanvasRefState}
                       onClick={handleSystemOrUsbPrint}
-                      className="min-h-[50px] px-4 rounded-xl bg-[#111317] text-white text-sm font-medium hover:bg-[#232730] inline-flex items-center justify-center gap-2 cursor-pointer"
+                      className="min-h-[50px] px-4 rounded-xl bg-[#111317] text-white text-sm font-medium hover:bg-[#232730] disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center justify-center gap-2 cursor-pointer"
                     >
-                      <Printer className="w-4 h-4" />
-                      {thermalPrinter.isConnected() ? 'Reprint USB' : 'Print 80mm'}
+                      {isQrProcessing ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Printer className="w-4 h-4" />
+                      )}
+                      {isQrProcessing
+                        ? 'Please wait...'
+                        : thermalPrinter.isConnected()
+                          ? 'Reprint USB'
+                          : 'Print 80mm'}
                     </button>
                     <button
                       type="button"
                       disabled={!digitalUrl}
                       onClick={() =>
-                        handleDownloadUrl(digitalUrl, `fourcut-color-${receiptNumber}.png`)
+                        handleDownloadUrl(digitalUrl, `sulitrato-color-${receiptNumber}.png`)
                       }
                       className="min-h-[50px] px-4 rounded-xl border border-[#E2E5EB] bg-white text-[#111317] text-sm font-medium hover:bg-[#F6F7F9] disabled:opacity-40 inline-flex items-center justify-center gap-2 cursor-pointer"
                     >
                       <Download className="w-4 h-4" />
-                      Save Color PNG
+                      Save Photo PNG
                     </button>
                     <button
                       type="button"
-                      disabled={!thermalUrl}
+                      disabled={!compositeVideoUrl}
                       onClick={() =>
-                        handleDownloadUrl(thermalUrl, `fourcut-thermal-576px-${receiptNumber}.png`)
+                        handleDownloadUrl(
+                          compositeVideoUrl,
+                          `sulitrato-live-${receiptNumber}.${compositeVideoExt}`,
+                        )
                       }
-                      className="sm:col-span-2 min-h-[46px] px-4 rounded-xl border border-[#E2E5EB] bg-white text-[#5F6672] text-sm font-medium hover:text-[#111317] hover:bg-[#F6F7F9] disabled:opacity-40 inline-flex items-center justify-center gap-2 cursor-pointer"
+                      className="min-h-[48px] px-4 rounded-xl border border-[#E2E5EB] bg-white text-[#111317] text-sm font-medium hover:bg-[#F6F7F9] disabled:opacity-40 inline-flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <Film className="w-4 h-4" />
+                      Save Video
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isQrProcessing || !thermalUrl}
+                      onClick={() =>
+                        handleDownloadUrl(thermalUrl, `sulitrato-thermal-576px-${receiptNumber}.png`)
+                      }
+                      className="min-h-[48px] px-4 rounded-xl border border-[#E2E5EB] bg-white text-[#5F6672] text-sm font-medium hover:text-[#111317] hover:bg-[#F6F7F9] disabled:opacity-40 inline-flex items-center justify-center gap-2 cursor-pointer"
                     >
                       <Download className="w-4 h-4" />
-                      Save 576px Thermal PNG
+                      Save Thermal PNG
                     </button>
+                    {!isQrProcessing && printJob.qrSource === 'dynamic' && printJob.qrUrl ? (
+                      <a
+                        href={printJob.qrUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="sm:col-span-2 min-h-[46px] px-4 rounded-xl border border-[#2F5BEA]/30 bg-[#EEF2FF] text-[#2F5BEA] text-sm font-medium hover:bg-[#E0E7FF] inline-flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        <ExternalLink className="w-4 h-4" />
+                        Open Drive Link
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={!digitalUrl && !compositeVideoUrl}
+                        onClick={() => setLocalDownloadOpen(true)}
+                        className="sm:col-span-2 min-h-[46px] px-4 rounded-xl border border-[#2F5BEA]/30 bg-[#EEF2FF] text-[#2F5BEA] text-sm font-medium hover:bg-[#E0E7FF] disabled:opacity-40 inline-flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        <ExternalLink className="w-4 h-4" />
+                        Open Download Page
+                      </button>
+                    )}
                   </div>
 
                   <button
@@ -1814,7 +2171,7 @@ export default function App() {
                     onClick={resetSession}
                     className="mt-6 w-full min-h-[56px] rounded-xl bg-[#2F5BEA] text-white font-display text-base font-semibold hover:bg-[#2449C7] active:scale-[0.98] transition cursor-pointer"
                   >
-                    Done ({secondsLeft}s)
+                    {isPrintReady ? `Done (${secondsLeft}s)` : 'Done'}
                   </button>
                 </div>
               </div>
