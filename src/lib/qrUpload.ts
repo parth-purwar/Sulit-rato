@@ -34,13 +34,15 @@ export interface DownloadViewPayload {
   expiresAt: number | null;
 }
 
-function blobToDataUrl(blob: Blob): Promise<string> {
+function blobToCleanDataUrl(blob: Blob, cleanMime: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onloadend = () => {
       const result = reader.result;
       if (typeof result === 'string') {
-        resolve(result);
+        const commaIdx = result.indexOf(',');
+        const payload = commaIdx >= 0 ? result.slice(commaIdx + 1) : result;
+        resolve(`data:${cleanMime};base64,${payload}`);
       } else {
         reject(new Error('Failed to encode media as data URL'));
       }
@@ -171,12 +173,16 @@ export async function uploadSessionMediaForQr(params: {
   }, QR_UPLOAD_CONFIG.timeoutMs);
 
   try {
-    const [photoBase64, videoBase64] = await Promise.all([
-      blobToDataUrl(photoBlob),
-      safeVideoBlob ? blobToDataUrl(safeVideoBlob) : Promise.resolve(''),
-    ]);
+    const normalizedMime = safeVideoBlob
+      ? normalizeVideoMime(videoMime || safeVideoBlob.type)
+      : '';
 
-    const normalizedMime = normalizeVideoMime(videoMime || safeVideoBlob?.type);
+    const [photoBase64, videoBase64] = await Promise.all([
+      blobToCleanDataUrl(photoBlob, 'image/jpeg'),
+      safeVideoBlob
+        ? blobToCleanDataUrl(safeVideoBlob, normalizedMime)
+        : Promise.resolve(''),
+    ]);
 
     const res = await fetch(endpoint, {
       method: 'POST',
@@ -200,11 +206,13 @@ export async function uploadSessionMediaForQr(params: {
     try {
       data = JSON.parse(rawText) as {url?: string; error?: string};
     } catch {
+      console.error('QR upload returned non-JSON response:', rawText.slice(0, 300));
       throw new Error('Unexpected response from upload endpoint.');
     }
 
     const returnedUrl = typeof data.url === 'string' ? data.url.trim() : '';
     if (!returnedUrl) {
+      console.error('QR upload response missing "url":', data);
       throw new Error(data.error || 'No download URL returned.');
     }
 
@@ -218,6 +226,7 @@ export async function uploadSessionMediaForQr(params: {
     if ((err as Error)?.name === 'AbortError' && !timedOut) {
       return {url: '', source: 'static'};
     }
+    console.error('QR upload failed:', timedOut ? 'Request timed out' : err);
     return {
       url: '',
       source: 'static',
